@@ -1,0 +1,26 @@
+version: "3.8"
+
+services:
+  kestra:
+    image: kestra/kestra:latest
+    container_name: kestra
+    # On expose le port pour accéder à l'interface depuis ton navigateur (Mac)
+    ports:
+      - "8080:8080"
+    volumes:
+      # /var/run/docker.sock permet à Kestra de lancer d'autres containers Docker (Scripts Python, Bash, etc.)
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Relie le dossier 'data' de ton Mac pour les fichiers générés par tes flows
+      - ./data:/kestra/data
+      # Relie le dossier 'logs' pour garder une trace des exécutions
+      - ./logs:/kestra/logs
+      # Relie le dossier 'repository' pour que la base de données H2 soit sauvée sur ton Mac
+      - ./repository:/kestra/repository
+      # On monte ton fichier de configuration perso dans le container
+      - ./config.yml:/app/config.yml
+      - ./workflows:/kestra/workflows
+    environment:
+      # Variable indispensable pour que Kestra lise ton fichier config.yml au démarrage
+      MICRONAUT_CONFIG_FILES: /app/config.yml
+    # La commande pour lancer Kestra en mode tout-en-un (Serveur + Worker + Scheduler)
+    command: server standalone

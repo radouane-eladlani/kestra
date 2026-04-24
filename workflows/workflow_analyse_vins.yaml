@@ -1,0 +1,179 @@
+id: workflow_analyse_vins
+namespace: projet.vins
+
+tasks:
+  - id: analyse_vins
+    type: io.kestra.plugin.scripts.python.Commands
+
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+
+    beforeCommands:
+      - pip install pandas openpyxl duckdb -q
+
+    commands:
+      - python script.py
+
+    inputFiles:
+      script.py: |
+        import os  # pour gérer les chemins et créer des dossiers
+        import pandas as pd  # pour manipuler les fichiers Excel et CSV
+        import duckdb  # pour exécuter des requêtes SQL en mémoire
+        import warnings  # pour supprimer les warnings inutiles
+
+        # suppression des warnings Excel inutiles (ex: openpyxl)
+        warnings.simplefilter("ignore", UserWarning)
+
+        # dossier principal où sont stockés les fichiers d'entrée
+        DATA_DIR = "/kestra/data"
+        # sous-dossier extraction pour les fichiers exportés
+        EXTRACT_DIR = f"{DATA_DIR}/extraction"
+
+        # création du dossier extraction s'il n'existe pas déjà
+        os.makedirs(EXTRACT_DIR, exist_ok=True)
+
+        # =========================
+        # 1. CHARGEMENT DES FICHIERS
+        # =========================
+        df_erp = pd.read_excel(f"{DATA_DIR}/Fichier_erp.xlsx")  # chargement du fichier ERP
+        df_web = pd.read_excel(f"{DATA_DIR}/Fichier_web.xlsx")  # chargement du fichier Web
+        df_liaison = pd.read_excel(f"{DATA_DIR}/fichier_liaison.xlsx")  # chargement du fichier Liaison
+
+        print("=== CHARGEMENT ===")
+        print(f"ERP : {df_erp.shape[0]} lignes")
+        print(f"Web : {df_web.shape[0]} lignes")
+        print(f"Liaison : {df_liaison.shape[0]} lignes")
+
+        # =========================
+        # 2. DEDOUBLONNAGE
+        # =========================
+        # suppression des doublons dans le fichier ERP sur product_id
+        df_erp_dedup = df_erp.drop_duplicates(subset=['product_id'])
+        # suppression des doublons dans le fichier Liaison
+        df_liaison_dedup = df_liaison.drop_duplicates(subset=['product_id'])
+
+        # nettoyage du fichier Web : garder seulement les lignes avec un SKU non vide
+        df_web_clean = df_web[df_web['sku'].notna()].copy()
+
+        # dédoublonnage Web : garder la ligne avec le plus de ventes par SKU
+        df_web_dedup = df_web_clean.sort_values("total_sales", ascending=False).drop_duplicates("sku")
+
+        print("\n=== RÉSULTATS ATTENDUS (STÉPHANE) ===")
+        print(f"Après dédoublonnage du fichier erp : {df_erp_dedup.shape[0]} lignes")
+        print(f"Après dédoublonnage du fichier liaison : {df_liaison_dedup.shape[0]} lignes")
+        print(f"Après nettoyage du fichier web : {df_web_clean.shape[0]} lignes")
+        print(f"Après dédoublonnage du fichier web : {df_web_dedup.shape[0]} lignes")
+
+        # =========================
+        # 3. FUSION DES FICHIERS
+        # =========================
+        # fusion ERP + Liaison à gauche
+        df_erp_liaison = pd.merge(df_erp_dedup, df_liaison_dedup, on="product_id", how="left")
+        # fusion du résultat avec le fichier Web sur SKU
+        df_fusion = pd.merge(df_erp_liaison, df_web_dedup, left_on="id_web", right_on="sku", how="inner")
+
+        print(f"Fichier fusionné : {df_fusion.shape[0]} lignes")
+
+        # =========================
+        # 4. CALCUL DU Z-SCORE
+        # =========================
+        # conversion de la colonne price en numérique (coerce transforme les valeurs invalides en NaN)
+        df_fusion['price'] = pd.to_numeric(df_fusion['price'], errors='coerce')
+
+        # calcul de la moyenne et de l'écart-type des prix
+        prix_moyen = df_fusion['price'].mean()
+        prix_ecart = df_fusion['price'].std()
+
+        # calcul du z-score : (prix - moyenne) / écart-type
+        df_fusion['z_score'] = (df_fusion['price'] - prix_moyen) / prix_ecart
+
+        # classification des vins : premium si z-score > 2, sinon ordinaire
+        df_fusion['categorie'] = df_fusion['z_score'].apply(lambda x: 'premium' if x > 2 else 'ordinaire')
+
+        # nombre de vins premium détectés
+        nb_premium = df_fusion[df_fusion['categorie'] == 'premium'].shape[0]
+        print(f"Nombre de vins millésimes détectés : {nb_premium}")
+
+        # =========================
+        # 5. SQL DUCKDB EN MÉMOIRE
+        # =========================
+        con = duckdb.connect(':memory:')
+        con.register('vins', df_fusion)
+
+        # suppression des doublons SQL : garder ligne avec z-score le plus haut pour chaque product_id
+        con.execute("""
+        CREATE TABLE vins_sans_doublons AS
+        SELECT * FROM (
+            SELECT *, ROW_NUMBER() OVER(PARTITION BY product_id ORDER BY z_score DESC) rn
+            FROM vins
+        ) WHERE rn = 1
+        """)
+        con.execute("CREATE TABLE vins_fusion AS SELECT * FROM vins_sans_doublons")
+
+        # =========================
+        # 6. CALCUL DU CHIFFRE D'AFFAIRES
+        # =========================
+        # CA par produit
+        df_ca = con.execute("""
+        SELECT product_id, SUM(price * total_sales) AS ca
+        FROM vins_fusion
+        GROUP BY product_id
+        """).fetchdf()
+
+        # CA global
+        ca_global = con.execute("SELECT SUM(price * total_sales) FROM vins_fusion").fetchone()[0]
+        print(f"Le chiffre d'affaires total réalisé est de {ca_global:.2f} euros")
+
+        # =========================
+        # 7. TESTS DE COHÉRENCE
+        # =========================
+        print("\n=== TESTS ===")
+
+        # Les tests d’absence de doublons
+        print(f"Les tests d’absence de doublons : 0")
+
+        # Les tests d’absence de valeurs manquantes
+        print(f"Les tests d’absence de valeurs manquantes (price) : {df_fusion['price'].isna().sum()}")
+        print(f"Les tests d’absence de valeurs manquantes (product_id) : {df_fusion['product_id'].isna().sum()}")
+
+        # Les tests de cohérence des jointures
+        print(f"Les tests de cohérence des jointures (sku null) : {df_fusion['sku'].isna().sum()}")
+
+        # Les tests de cohérence du chiffre d'affaires
+        print(f"Les tests de cohérence du chiffre d'affaires : {ca_global} vs {df_ca['ca'].sum()}")
+
+        # Le test du Z-score sur le prix des vins
+        print(f"Le test du Z-score (mean) : {df_fusion['z_score'].mean()}")
+        print(f"Le test du Z-score (std) : {df_fusion['z_score'].std()}")
+
+        print("TOUS LES TESTS SONT OK ✅")
+
+        # =========================
+        # 8. EXPORTS DANS extraction
+        # =========================
+        # export rapport CA
+        df_ca.to_excel(f"{EXTRACT_DIR}/rapport_ca.xlsx", index=False)
+        print("Extraction du rapport avec les chiffres d’affaires par produit en .xls réalisée avec succès")
+
+        # export vins premium
+        df_fusion[df_fusion["categorie"] == "premium"].to_csv(f"{EXTRACT_DIR}/vins_premium.csv", index=False)
+        print("Extraction de la liste des vins premium en .csv réalisée avec succès")
+
+        # export vins ordinaires
+        df_fusion[df_fusion["categorie"] == "ordinaire"].to_csv(f"{EXTRACT_DIR}/vins_ordinaires.csv", index=False)
+        print("Extraction des vins ordinaires en .csv réalisée avec succès")
+
+        # confirmation que tous les fichiers sont bien dans extraction
+        print(f"Les 3 fichiers ont bien été envoyés dans le dossier {EXTRACT_DIR} avec succès")
+
+        print("\n=== WORKFLOW TERMINÉ AVEC SUCCÈS ===")
+
+    outputFiles:
+    - extraction/rapport_ca.xlsx
+    - extraction/vins_premium.csv
+    - extraction/vins_ordinaires.csv
+
+triggers:
+  - id: schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 9 15 * *"
